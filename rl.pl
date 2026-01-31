@@ -642,6 +642,7 @@ use strict;
 use warnings;
 use File::Spec;
 use File::Basename qw(basename);
+use Getopt::Long   qw(GetOptionsFromArray);
 
 sub _default_history_file {
     my ($cmd_aryref) = @_;
@@ -664,25 +665,51 @@ sub main {
     my $history_file;
     my $no_history = 0;
 
-    my $ok = GetOptionsFromArray(
-        \@argv,
-        'backend=s'      => \$backend,
-        'history-file=s' => \$history_file,
-        'no-history!'    => \$no_history,
-    );
-    die "bad options\n" if !$ok;
-
-    # Split at --
+    # Support both:
+    #   rl [rl-options] -- command [args...]
+    # and the convenient:
+    #   rl command [args...]
+    #
+    # If you need to pass options that might collide with rl-options, use `--`.
     my $sep = -1;
     for ( my $i = 0 ; $i < @argv ; $i++ ) {
         if ( $argv[$i] eq '--' ) { $sep = $i; last; }
     }
+
+    my ( @opt_argv, @cmd );
+    if ( $sep >= 0 ) {
+        @opt_argv = @argv[ 0 .. $sep - 1 ];
+        @cmd      = @argv[ $sep + 1 .. $#argv ];
+    }
+    else {
+        @opt_argv = @argv;
+    }
+
+    {
+# In the no-`--` form, don't choke on unknown options (they belong to the command).
+        local @Getopt::Long::ARGV        = @opt_argv;
+        local $Getopt::Long::error       = 0;
+        local $Getopt::Long::passthrough = 1;
+        Getopt::Long::Configure(qw(pass_through no_auto_abbrev bundling));
+
+        my $ok = GetOptionsFromArray(
+            \@opt_argv,
+            'backend=s'      => \$backend,
+            'history-file=s' => \$history_file,
+            'no-history!'    => \$no_history,
+        );
+        die "bad options\n" if !$ok;
+    }
+
+    if ( $sep < 0 ) {
+
+        # After stripping rl-options, whatever remains is the command
+        @cmd = @opt_argv;
+    }
+
     die
 "usage: rl [--backend auto|gnu|perl5] [--history-file PATH] [--no-history] -- command [args...]\n"
-      if $sep < 0;
-
-    my @cmd = @argv[ $sep + 1 .. $#argv ];
-    die "usage: rl ... -- command [args...]\n" if !@cmd;
+      if !@cmd;
 
     $history_file ||= _default_history_file( \@cmd );
 
