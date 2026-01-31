@@ -92,7 +92,8 @@ use strict;
 use warnings;
 use IO::Pty;
 use IO::Select;
-use POSIX qw(dup2 WNOHANG);
+use POSIX qw(setsid dup2 WNOHANG);
+use Fcntl qw(F_SETFD FD_CLOEXEC);
 
 sub new {
     my ($class) = @_;
@@ -122,10 +123,8 @@ sub spawn {
 
   # Child process: make PTY slave the controlling terminal and hook stdio to it.
   # Important: do this after fork.
-        eval {
-            setsid()
-              ;   # detach from any controlling terminal, then acquire PTY slave
-        };
+  # best-effort; ok if it fails on some platforms
+        eval { setsid(); 1 };
 
         # make_slave_controlling_terminal must be called in child
         $self->{pty}->make_slave_controlling_terminal();
@@ -153,7 +152,7 @@ sub spawn {
 # not necessarily the $slave handle. We'll avoid using $pty->close_slave and instead keep $slave
 # open solely for clone_winsize_from.
 # Close-on-exec safety:
-    eval { $self->{slave}->fcntl( Fcntl::F_SETFD(), Fcntl::FD_CLOEXEC() ) };
+    eval { $self->{slave}->fcntl( F_SETFD, FD_CLOEXEC ) };
 
     return $pid;
 }
@@ -424,6 +423,14 @@ sub new {
 
 sub read_line_blocking {
     my ($self) = @_;
+
+# Term::ReadLine::Perl5 can emit extremely noisy internal warnings under `use warnings`,
+# e.g. "Negative repeat count does nothing ..." for ordinary typing. Filter just that.
+    local $SIG{__WARN__} = sub {
+        my ($msg) = @_;
+        return if defined($msg) && $msg =~ /Negative repeat count does nothing/;
+        warn $msg;
+    };
     return $self->{term}->readline( $self->{prompt} );
 }
 
@@ -446,17 +453,18 @@ sub new_auto {
     my $which = $opt{backend} // 'auto';
 
     if ( $which eq 'gnu' || $which eq 'auto' ) {
-        my $ok = eval { RL::Readline::Gnu->new(%opt); 1 };
-        return RL::Readline::Gnu->new(%opt) if $ok;
-        return die "backend gnu requested but unavailable: $@"
-          if $which eq 'gnu';
+        my $ok = eval { require Term::ReadLine::Gnu; 1 };
+        return RL::Readline::Gnu->new(%opt)             if $ok;
+        die "backend gnu requested but unavailable: $@" if $which eq 'gnu';
     }
 
     if ( $which eq 'perl5' || $which eq 'auto' ) {
-        my $ok = eval { RL::Readline::Perl5->new(%opt); 1 };
-        return RL::Readline::Perl5->new(%opt) if $ok;
-        return die "backend perl5 requested but unavailable: $@"
-          if $which eq 'perl5';
+
+# Term::ReadLine::Perl5 shells out to $ENV{SHELL} during init; ensure it exists.  [oai_citation:1‡cpancover.com](https://cpancover.com/latest/Term-ReadLine-Perl5-1.45/lib-Term-ReadLine-Perl5-pm.html)
+        $ENV{SHELL} ||= '/bin/sh';
+        my $ok = eval { require Term::ReadLine::Perl5; 1 };
+        return RL::Readline::Perl5->new(%opt)             if $ok;
+        die "backend perl5 requested but unavailable: $@" if $which eq 'perl5';
     }
 
     die
@@ -665,33 +673,15 @@ sub main {
     my $history_file;
     my $no_history = 0;
 
-    # Support both:
-    #   rl [rl-options] -- command [args...]
-    # and the convenient:
-    #   rl command [args...]
-    #
-    # If you need to pass options that might collide with rl-options, use `--`.
     my $sep = -1;
     for ( my $i = 0 ; $i < @argv ; $i++ ) {
         if ( $argv[$i] eq '--' ) { $sep = $i; last; }
     }
 
-    my ( @opt_argv, @cmd );
+    my @cmd;
     if ( $sep >= 0 ) {
-        @opt_argv = @argv[ 0 .. $sep - 1 ];
-        @cmd      = @argv[ $sep + 1 .. $#argv ];
-    }
-    else {
-        @opt_argv = @argv;
-    }
-
-    {
-# In the no-`--` form, don't choke on unknown options (they belong to the command).
-        local @Getopt::Long::ARGV        = @opt_argv;
-        local $Getopt::Long::error       = 0;
-        local $Getopt::Long::passthrough = 1;
-        Getopt::Long::Configure(qw(pass_through no_auto_abbrev bundling));
-
+        my @opt_argv = @argv[ 0 .. $sep - 1 ];
+        @cmd = @argv[ $sep + 1 .. $#argv ];
         my $ok = GetOptionsFromArray(
             \@opt_argv,
             'backend=s'      => \$backend,
@@ -700,15 +690,13 @@ sub main {
         );
         die "bad options\n" if !$ok;
     }
-
-    if ( $sep < 0 ) {
-
-        # After stripping rl-options, whatever remains is the command
-        @cmd = @opt_argv;
+    else {
+        # No '--' => treat everything as the command; no rl-options parsed.
+        @cmd = @argv;
     }
 
     die
-"usage: rl [--backend auto|gnu|perl5] [--history-file PATH] [--no-history] -- command [args...]\n"
+"usage:\n  rl command [args...]\n  rl [--backend auto|gnu|perl5] [--history-file PATH] [--no-history] -- command [args...]\n"
       if !@cmd;
 
     $history_file ||= _default_history_file( \@cmd );
