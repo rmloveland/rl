@@ -136,6 +136,18 @@ sub spawn {
         dup2( fileno($slave), 1 ) or die "dup2 stdout: $!";
         dup2( fileno($slave), 2 ) or die "dup2 stderr: $!";
 
+     # Disable echo on the PTY slave so the user's line doesn't get echoed back
+     # by the PTY line discipline (readline already echoes locally).
+     # Use IO::Stty to avoid pulling in POSIX::Termios and its dependency chain.
+        eval {
+            require IO::Stty;
+            IO::Stty::stty( \*STDIN, '-echo' );
+            1;
+        } or do {
+
+            # best-effort; ignore if unavailable/fails
+        };
+
         # Close fds we no longer need
         $self->{pty}->close();
         $slave->close();
@@ -495,7 +507,9 @@ sub new {
         no_history    => $nohist,
         events        => [],
         _stdout_fh    => $opt{stdout_fh} || \*STDOUT,
-        _pump_pid     => undef,
+        _sel          => undef,
+        _outbuf       => '',
+        _promptbuf    => '',
         _use_callback =>
           ( $rl->can('supports_callback') && $rl->supports_callback ) ? 1 : 0,
     }, $class;
@@ -510,34 +524,12 @@ sub new {
 
 sub start {
     my ($self) = @_;
+    $self->{_sel} = IO::Select->new();
+    $self->{_sel}->add( $self->{pty}->master_fh );
     if ( $self->{_use_callback} ) {
-        $self->{rl}->install_callback();
-        $self->{_sel} = IO::Select->new();
-        $self->{_sel}->add( $self->{pty}->master_fh );
         $self->{_sel}->add( \*STDIN );
-        return;
+        $self->{rl}->install_callback();
     }
-
-# Fallback mode: fork an output pump so child output continues while we block in readline.
-    my $pid = fork();
-    die "fork failed: $!" unless defined $pid;
-
-    if ( $pid == 0 ) {
-
-        # Pump process: read PTY master and write to STDOUT.
-        my $pty = $self->{pty};
-        local $SIG{PIPE} = 'IGNORE';
-
-        while (1) {
-            my ( $data, $err ) = $pty->read_master(8192);
-            last if defined($err) && $err eq 'eof';
-            last if !defined $data || $data eq '';
-            syswrite( STDOUT, $data );
-        }
-        exit 0;
-    }
-
-    $self->{_pump_pid} = $pid;
 }
 
 sub finish {
@@ -551,13 +543,32 @@ sub finish {
     if ( $self->{_use_callback} && $self->{rl}->can('uninstall_callback') ) {
         $self->{rl}->uninstall_callback();
     }
+}
 
-    if ( defined $self->{_pump_pid} ) {
+sub _process_child_output {
+    my ( $self, $data ) = @_;
+    return if !defined $data || $data eq '';
 
-        # Try to stop pump; it should exit on PTY EOF anyway.
-        kill 'TERM', $self->{_pump_pid};
-        waitpid( $self->{_pump_pid}, 0 );
+    # Normalize CRLF / CR to LF for prompt parsing.
+    $data =~ s/\r\n/\n/g;
+    $data =~ s/\r/\n/g;
+
+    $self->{_outbuf} .= $data;
+
+    # Split into lines; keep trailing fragment (no newline) as prompt buffer.
+    my @parts = split( /\n/, $self->{_outbuf}, -1 );
+    my $tail  = pop @parts;    # may be '' if buffer ended with \n
+
+    for my $line (@parts) {
+        push @{ $self->{events} }, { type => 'pty', data => $line . "\n" };
     }
+
+ # The tail is whatever the child printed without a terminating newline.
+ # Treat it as the prompt and do NOT print it directly; readline will render it.
+    $self->{_promptbuf} = $tail // '';
+
+    # Reset outbuf to just the tail (not yet printed).
+    $self->{_outbuf} = $self->{_promptbuf};
 }
 
 sub next_event {
@@ -574,23 +585,29 @@ sub next_event {
         return { type => 'child_exit', status => $st };
     }
 
-    if ( $self->{_use_callback} ) {
-        my @ready = $self->{_sel}->can_read(0.1);
+    # First priority: if PTY has output, consume it and enqueue events.
+    my @pty_ready = $self->{_sel}->can_read(0);
+    for my $fh (@pty_ready) {
+        next if $fh != $self->{pty}->master_fh;
+        my ( $data, $err ) = $self->{pty}->read_master(8192);
+        if ( defined $err && $err eq 'eof' ) {
+            return undef;
+        }
+        $self->_process_child_output($data) if defined $data && length($data);
+        return shift @{ $self->{events} }   if @{ $self->{events} };
+    }
 
+    if ( $self->{_use_callback} ) {
+
+        # Interleaved mode (GNU): wait briefly for either PTY output or stdin.
+        my @ready = $self->{_sel}->can_read(0.1);
         for my $fh (@ready) {
             if ( $fh == $self->{pty}->master_fh ) {
                 my ( $data, $err ) = $self->{pty}->read_master(8192);
-                if ( defined $err && $err eq 'eof' ) {
-
-                    # child likely exited; let try_wait pick it up next
-                    next;
-                }
-                if ( defined $data && length($data) ) {
-                    push @{ $self->{events} }, { type => 'pty', data => $data };
-                }
+                if ( defined $err && $err eq 'eof' ) { next; }
+                $self->_process_child_output($data);
             }
             else {
-                # stdin readable: ask readline to consume a char
                 $self->{rl}->read_char_callback();
                 for my $line ( $self->{rl}->take_completed_lines() ) {
                     push @{ $self->{events} },
@@ -598,12 +615,19 @@ sub next_event {
                 }
             }
         }
-
         return shift @{ $self->{events} } if @{ $self->{events} };
         return undef;
     }
 
-# Fallback mode: blocking readline; PTY output is being pumped by helper process
+# Blocking readline mode (Perl5):
+# - We already drained any pending child output above (including prompt fragment).
+# - Now call readline with the captured prompt.
+    my $prompt = $self->{_promptbuf} // '';
+    $self->{_promptbuf} = '';
+    $self->{_outbuf}    = '';
+
+    # Update backend prompt for this read.
+    $self->{rl}->{prompt} = $prompt;
     my $line = $self->{rl}->read_line_blocking();
     return { type => 'line', line => $line };
 }
