@@ -1,0 +1,733 @@
+#!/usr/bin/env perl
+
+# rl - a basic rlwrap-like PTY+readline wrapper in Perl
+#
+# Single-file distribution containing all packages.
+#
+# Usage:
+#   rl [--backend auto|gnu|perl5] [--history-file PATH] [--no-history] -- command [args...]
+#
+# Notes:
+# - Uses a PTY so the wrapped program thinks it's on a real terminal.
+# - Prefers Term::ReadLine::Gnu (best UX). Falls back to Term::ReadLine::Perl5.
+# - If we have a callback-capable backend (Gnu), we interleave child output and user editing
+#   in one process (better UX).
+# - Otherwise, we fork an output pump process which forwards child output to STDOUT while
+#   the parent does blocking readline; output may occasionally garble the edit line.
+
+use strict;
+use warnings;
+use feature        qw(say);
+use Getopt::Long   qw(GetOptionsFromArray);
+use File::Basename qw(basename);
+use File::Spec;
+use POSIX      qw(setsid WNOHANG);
+use IO::Handle ();
+
+# =========================
+# RL::Core (testable core)
+# =========================
+package RL::Core;
+use strict;
+use warnings;
+
+# Protocol for $io object:
+#   my $ev = $io->next_event();  # hashref or undef
+# events:
+#   { type => 'line', line => $str }         # line from user (no trailing "\n")
+#   { type => 'pty',  data => $bytes }       # bytes from child
+#   { type => 'child_exit', status => $st }  # wait status
+#
+# and IO methods:
+#   $io->send_to_child($bytes)
+#   $io->write_output($bytes)
+#   $io->add_history($line)
+
+sub run {
+    my ( $class, $io ) = @_;
+    my $running = 1;
+
+    while ($running) {
+        my $ev = $io->next_event();
+        next
+          if !
+          defined $ev
+          ; # allow IO to be "polling"; tests can still terminate via child_exit
+
+        my $t = $ev->{type} // '';
+        if ( $t eq 'pty' ) {
+            my $d = $ev->{data};
+            $io->write_output($d) if defined $d && length($d);
+        }
+        elsif ( $t eq 'line' ) {
+            my $line = $ev->{line};
+
+            # Ctrl-D / EOF is represented by undef line in some drivers.
+            if ( !defined $line ) {
+                $io->send_to_child('')
+                  ;    # no-op; driver may close underlying fd separately
+                next;
+            }
+            $io->add_history($line);
+            $io->send_to_child( $line . "\n" );
+        }
+        elsif ( $t eq 'child_exit' ) {
+            $running = 0;
+        }
+        else {
+            # unknown event - ignore
+        }
+    }
+
+    return 0;
+}
+
+1;
+
+# =========================
+# RL::PTY (real PTY runner)
+# =========================
+package RL::PTY;
+use strict;
+use warnings;
+use IO::Pty;
+use IO::Select;
+use POSIX qw(dup2 WNOHANG);
+
+sub new {
+    my ($class) = @_;
+    my $pty     = IO::Pty->new();
+    my $slave   = $pty->slave();
+    $pty->autoflush(1);
+    $slave->autoflush(1);
+
+    return bless {
+        pty   => $pty,
+        slave => $slave,
+        pid   => undef,
+    }, $class;
+}
+
+sub spawn {
+    my ( $self, $cmd_aryref ) = @_;
+    die "spawn expects arrayref"
+      if ref($cmd_aryref) ne 'ARRAY' || !@$cmd_aryref;
+
+    my ( $cmd, @args ) = @$cmd_aryref;
+
+    my $pid = fork();
+    die "fork failed: $!" unless defined $pid;
+
+    if ( $pid == 0 ) {
+
+  # Child process: make PTY slave the controlling terminal and hook stdio to it.
+  # Important: do this after fork.
+        eval {
+            setsid()
+              ;   # detach from any controlling terminal, then acquire PTY slave
+        };
+
+        # make_slave_controlling_terminal must be called in child
+        $self->{pty}->make_slave_controlling_terminal();
+
+        my $slave = $self->{slave};
+
+        # Duplicate slave fd to STDIN/STDOUT/STDERR
+        dup2( fileno($slave), 0 ) or die "dup2 stdin: $!";
+        dup2( fileno($slave), 1 ) or die "dup2 stdout: $!";
+        dup2( fileno($slave), 2 ) or die "dup2 stderr: $!";
+
+        # Close fds we no longer need
+        $self->{pty}->close();
+        $slave->close();
+
+        exec {$cmd} $cmd, @args;
+        die "exec failed for $cmd: $!";
+    }
+
+    # Parent
+    $self->{pid} = $pid;
+
+# Parent should close its copy of the slave (IO::Pty docs recommend close_slave in parent).
+# But we keep a slave handle for winsize cloning; close_slave closes the internal ref in $pty,
+# not necessarily the $slave handle. We'll avoid using $pty->close_slave and instead keep $slave
+# open solely for clone_winsize_from.
+# Close-on-exec safety:
+    eval { $self->{slave}->fcntl( Fcntl::F_SETFD(), Fcntl::FD_CLOEXEC() ) };
+
+    return $pid;
+}
+
+sub pid { $_[0]->{pid} }
+
+sub master_fh { $_[0]->{pty} }
+
+sub slave_fh { $_[0]->{slave} }
+
+sub write_master {
+    my ( $self, $bytes ) = @_;
+    return 0 if !defined $bytes;
+    my $fh  = $self->{pty};
+    my $len = length($bytes);
+    my $off = 0;
+    while ( $off < $len ) {
+        my $w = syswrite( $fh, $bytes, $len - $off, $off );
+        return 0 if !defined $w;
+        $off += $w;
+    }
+    return 1;
+}
+
+sub read_master {
+    my ( $self, $max ) = @_;
+    $max ||= 8192;
+    my $buf = '';
+    my $r   = sysread( $self->{pty}, $buf, $max );
+    return ( undef, "sysread failed: $!" ) if !defined $r;
+    return ( '',    'eof' )                if $r == 0;
+    return ( $buf,  undef );
+}
+
+sub try_wait {
+    my ($self) = @_;
+    return undef if !defined $self->{pid};
+    my $p = waitpid( $self->{pid}, WNOHANG );
+    return undef if $p == 0;
+    return $?;    # wait status
+}
+
+sub clone_winsize_from_stdin {
+    my ($self) = @_;
+
+    # Best-effort; if this fails, it's not fatal.
+    eval {
+        $self->{slave}->clone_winsize_from( \*STDIN );
+        1;
+    } or do {
+
+        # ignore
+    };
+}
+
+1;
+
+# =========================
+# RL::Readline backends
+# =========================
+package RL::Readline::Base;
+use strict;
+use warnings;
+
+sub supports_callback { 0 }
+
+sub new { die "abstract" }
+
+sub prompt { $_[0]->{prompt} }
+
+sub read_line_blocking { die "abstract" }
+
+sub install_callback { die "no callback" }
+
+sub read_char_callback { die "no callback" }
+
+sub take_completed_lines {
+    my ($self) = @_;
+    my @out = @{ $self->{completed} || [] };
+    $self->{completed} = [];
+    return @out;
+}
+
+sub add_history_line {
+    my ( $self, $line ) = @_;
+    return if !defined $line || $line !~ /\S/;
+    my $term = $self->{term};
+    if ( $term && $term->can('addhistory') ) {    # some backends
+        eval { $term->addhistory($line) };
+    }
+    elsif ( $term && $term->can('add_history') ) {    # Term::ReadLine::Perl5
+        eval { $term->add_history($line) };
+    }
+    else {
+        eval { $term->AddHistory($line) } if $term && $term->can('AddHistory');
+    }
+}
+
+sub load_history_file {
+    my ( $self, $path ) = @_;
+    return 1 if !$path || !-e $path;
+    my $term = $self->{term};
+    my $feat = eval { $term->Features } || {};
+    if (   $term
+        && $term->can('ReadHistory')
+        && ( $feat->{readHistory} || $feat->{ReadHistory} ) )
+    {
+        eval { $term->ReadHistory($path); 1 } or return 0;
+        return 1;
+    }
+
+    # Fallback: simple line-by-line read into history
+    open my $fh, '<', $path or return 0;
+    while ( my $l = <$fh> ) {
+        chomp $l;
+        $self->add_history_line($l);
+    }
+    close $fh;
+    return 1;
+}
+
+sub save_history_file {
+    my ( $self, $path ) = @_;
+    return 1 if !$path;
+    my $term = $self->{term};
+    my $feat = eval { $term->Features } || {};
+    if (   $term
+        && $term->can('WriteHistory')
+        && ( $feat->{writeHistory} || $feat->{WriteHistory} ) )
+    {
+        eval { $term->WriteHistory($path); 1 } or return 0;
+        return 1;
+    }
+
+    # Fallback: append-only; best-effort (caller may also do append-per-line)
+    return 1;
+}
+
+sub enable_filename_completion_best_effort {
+    my ($self) = @_;
+
+    # Backends differ; try common hooks. If unsupported, silently do nothing.
+    my $term = $self->{term} or return;
+
+    my $attribs = eval { $term->Attribs } || {};
+    return if ref($attribs) ne 'HASH';
+
+  # Many GNU-readline compatible interfaces accept attempted_completion_function
+  # returning an arrayref of matches.
+    $attribs->{attempted_completion_function} = sub {
+        my ( $text, $line, $start, $end ) = @_;
+        $text //= '';
+        my $prefix = $text;
+
+        # Expand ~
+        if ( $prefix =~ /^~([^\/]*)/ ) {
+            my $u = $1;
+            if ( $u eq '' ) {
+                my $home = $ENV{HOME} || '';
+                $prefix =~ s/^~/$home/ if $home ne '';
+            }
+
+            # ~user expansion omitted for simplicity
+        }
+
+        # If no directory part, glob in cwd; otherwise glob with that prefix
+        my @m = glob( $prefix . '*' );
+
+        # Return only basenames if user didn't type a slash
+        if ( $text !~ m{/} ) {
+            @m = map { ( my $b = $_ ) =~ s{.*/}{}r } @m;
+        }
+
+        # De-dup
+        my %seen;
+        @m = grep { !$seen{$_}++ } @m;
+
+        return \@m;
+    };
+}
+
+1;
+
+package RL::Readline::Gnu;
+use strict;
+use warnings;
+
+sub supports_callback { 1 }
+
+sub new {
+    my ( $class, %opt ) = @_;
+
+    require Term::ReadLine;
+    require Term::ReadLine::Gnu;
+
+    my $term = Term::ReadLine->new('rl');
+    my $self = bless {
+        term      => $term,
+        prompt    => ( $opt{prompt} // '' ),
+        completed => [],
+    }, $class;
+
+    $self->enable_filename_completion_best_effort();
+
+    return $self;
+}
+
+sub read_line_blocking {
+    my ($self) = @_;
+    return $self->{term}->readline( $self->{prompt} );
+}
+
+sub install_callback {
+    my ($self) = @_;
+    my $term = $self->{term};
+
+    $term->callback_handler_install(
+        $self->{prompt},
+        sub {
+            my ($line) = @_;
+
+            # readline returns undef on EOF
+            push @{ $self->{completed} }, $line;
+        }
+    );
+}
+
+sub read_char_callback {
+    my ($self) = @_;
+    $self->{term}->callback_read_char();
+}
+
+sub uninstall_callback {
+    my ($self) = @_;
+    eval { $self->{term}->callback_handler_remove() };
+}
+
+sub add_history_line  { RL::Readline::Base::add_history_line(@_) }
+sub load_history_file { RL::Readline::Base::load_history_file(@_) }
+sub save_history_file { RL::Readline::Base::save_history_file(@_) }
+
+sub enable_filename_completion_best_effort {
+    RL::Readline::Base::enable_filename_completion_best_effort(@_);
+}
+
+1;
+
+package RL::Readline::Perl5;
+use strict;
+use warnings;
+
+sub new {
+    my ( $class, %opt ) = @_;
+
+    require Term::ReadLine::Perl5;
+    my $term = Term::ReadLine::Perl5->new('rl');
+
+    my $self = bless {
+        term      => $term,
+        prompt    => ( $opt{prompt} // '' ),
+        completed => [],
+    }, $class;
+
+    $self->enable_filename_completion_best_effort();
+
+    return $self;
+}
+
+sub read_line_blocking {
+    my ($self) = @_;
+    return $self->{term}->readline( $self->{prompt} );
+}
+
+sub add_history_line  { RL::Readline::Base::add_history_line(@_) }
+sub load_history_file { RL::Readline::Base::load_history_file(@_) }
+sub save_history_file { RL::Readline::Base::save_history_file(@_) }
+
+sub enable_filename_completion_best_effort {
+    RL::Readline::Base::enable_filename_completion_best_effort(@_);
+}
+
+1;
+
+package RL::Readline;
+use strict;
+use warnings;
+
+sub new_auto {
+    my ( $class, %opt ) = @_;
+    my $which = $opt{backend} // 'auto';
+
+    if ( $which eq 'gnu' || $which eq 'auto' ) {
+        my $ok = eval { RL::Readline::Gnu->new(%opt); 1 };
+        return RL::Readline::Gnu->new(%opt) if $ok;
+        return die "backend gnu requested but unavailable: $@"
+          if $which eq 'gnu';
+    }
+
+    if ( $which eq 'perl5' || $which eq 'auto' ) {
+        my $ok = eval { RL::Readline::Perl5->new(%opt); 1 };
+        return RL::Readline::Perl5->new(%opt) if $ok;
+        return die "backend perl5 requested but unavailable: $@"
+          if $which eq 'perl5';
+    }
+
+    die
+"No usable readline backend found. Try installing Term::ReadLine::Gnu or Term::ReadLine::Perl5";
+}
+
+1;
+
+# =========================
+# RL::IO::Real (core driver)
+# =========================
+package RL::IO::Real;
+use strict;
+use warnings;
+use IO::Select;
+
+sub new {
+    my ( $class, %opt ) = @_;
+    my $pty    = $opt{pty} or die "pty required";
+    my $rl     = $opt{rl}  or die "readline required";
+    my $hist   = $opt{history_file};      # may be undef
+    my $nohist = $opt{no_history} // 0;
+
+    my $self = bless {
+        pty           => $pty,
+        rl            => $rl,
+        history_file  => $hist,
+        no_history    => $nohist,
+        events        => [],
+        _stdout_fh    => $opt{stdout_fh} || \*STDOUT,
+        _pump_pid     => undef,
+        _use_callback =>
+          ( $rl->can('supports_callback') && $rl->supports_callback ) ? 1 : 0,
+    }, $class;
+
+    # Load history
+    if ( !$self->{no_history} && $self->{history_file} ) {
+        $rl->load_history_file( $self->{history_file} );
+    }
+
+    return $self;
+}
+
+sub start {
+    my ($self) = @_;
+    if ( $self->{_use_callback} ) {
+        $self->{rl}->install_callback();
+        $self->{_sel} = IO::Select->new();
+        $self->{_sel}->add( $self->{pty}->master_fh );
+        $self->{_sel}->add( \*STDIN );
+        return;
+    }
+
+# Fallback mode: fork an output pump so child output continues while we block in readline.
+    my $pid = fork();
+    die "fork failed: $!" unless defined $pid;
+
+    if ( $pid == 0 ) {
+
+        # Pump process: read PTY master and write to STDOUT.
+        my $pty = $self->{pty};
+        local $SIG{PIPE} = 'IGNORE';
+
+        while (1) {
+            my ( $data, $err ) = $pty->read_master(8192);
+            last if defined($err) && $err eq 'eof';
+            last if !defined $data || $data eq '';
+            syswrite( STDOUT, $data );
+        }
+        exit 0;
+    }
+
+    $self->{_pump_pid} = $pid;
+}
+
+sub finish {
+    my ($self) = @_;
+
+    # Save history
+    if ( !$self->{no_history} && $self->{history_file} ) {
+        $self->{rl}->save_history_file( $self->{history_file} );
+    }
+
+    if ( $self->{_use_callback} && $self->{rl}->can('uninstall_callback') ) {
+        $self->{rl}->uninstall_callback();
+    }
+
+    if ( defined $self->{_pump_pid} ) {
+
+        # Try to stop pump; it should exit on PTY EOF anyway.
+        kill 'TERM', $self->{_pump_pid};
+        waitpid( $self->{_pump_pid}, 0 );
+    }
+}
+
+sub next_event {
+    my ($self) = @_;
+
+    # Drain queued events first
+    if ( @{ $self->{events} } ) {
+        return shift @{ $self->{events} };
+    }
+
+    # Check child exit
+    my $st = $self->{pty}->try_wait();
+    if ( defined $st ) {
+        return { type => 'child_exit', status => $st };
+    }
+
+    if ( $self->{_use_callback} ) {
+        my @ready = $self->{_sel}->can_read(0.1);
+
+        for my $fh (@ready) {
+            if ( $fh == $self->{pty}->master_fh ) {
+                my ( $data, $err ) = $self->{pty}->read_master(8192);
+                if ( defined $err && $err eq 'eof' ) {
+
+                    # child likely exited; let try_wait pick it up next
+                    next;
+                }
+                if ( defined $data && length($data) ) {
+                    push @{ $self->{events} }, { type => 'pty', data => $data };
+                }
+            }
+            else {
+                # stdin readable: ask readline to consume a char
+                $self->{rl}->read_char_callback();
+                for my $line ( $self->{rl}->take_completed_lines() ) {
+                    push @{ $self->{events} },
+                      { type => 'line', line => $line };
+                }
+            }
+        }
+
+        return shift @{ $self->{events} } if @{ $self->{events} };
+        return undef;
+    }
+
+# Fallback mode: blocking readline; PTY output is being pumped by helper process
+    my $line = $self->{rl}->read_line_blocking();
+    return { type => 'line', line => $line };
+}
+
+sub send_to_child {
+    my ( $self, $bytes ) = @_;
+    return $self->{pty}->write_master($bytes);
+}
+
+sub write_output {
+    my ( $self, $bytes ) = @_;
+    my $fh = $self->{_stdout_fh};
+    syswrite( $fh, $bytes ) if defined $bytes && length($bytes);
+    return 1;
+}
+
+sub add_history {
+    my ( $self, $line ) = @_;
+    return if $self->{no_history};
+    $self->{rl}->add_history_line($line);
+
+ # In crashy scenarios, append-per-line is safer than write-on-exit for backends
+ # that don't implement WriteHistory.
+    my $path = $self->{history_file};
+    return if !$path;
+    return if !defined $line || $line !~ /\S/;
+
+    # Best-effort append, ignore errors.
+    if ( open my $fh, '>>', $path ) {
+        print {$fh} $line, "\n";
+        close $fh;
+    }
+
+    return 1;
+}
+
+1;
+
+# =========================
+# RL::CLI + main
+# =========================
+package RL::CLI;
+use strict;
+use warnings;
+use File::Spec;
+use File::Basename qw(basename);
+
+sub _default_history_file {
+    my ($cmd_aryref) = @_;
+    my $cmd0         = $cmd_aryref->[0] // 'cmd';
+    my $base         = basename($cmd0);
+    $base =~ s/[^A-Za-z0-9._-]+/_/g;
+
+    my $home = $ENV{HOME} || '.';
+    my $dir  = File::Spec->catdir( $home, '.rl' );
+    if ( !-d $dir ) {
+        mkdir $dir;    # best-effort
+    }
+    return File::Spec->catfile( $dir, "$base.history" );
+}
+
+sub main {
+    my ( $class, @argv ) = @_;
+
+    my $backend = 'auto';
+    my $history_file;
+    my $no_history = 0;
+
+    my $ok = GetOptionsFromArray(
+        \@argv,
+        'backend=s'      => \$backend,
+        'history-file=s' => \$history_file,
+        'no-history!'    => \$no_history,
+    );
+    die "bad options\n" if !$ok;
+
+    # Split at --
+    my $sep = -1;
+    for ( my $i = 0 ; $i < @argv ; $i++ ) {
+        if ( $argv[$i] eq '--' ) { $sep = $i; last; }
+    }
+    die
+"usage: rl [--backend auto|gnu|perl5] [--history-file PATH] [--no-history] -- command [args...]\n"
+      if $sep < 0;
+
+    my @cmd = @argv[ $sep + 1 .. $#argv ];
+    die "usage: rl ... -- command [args...]\n" if !@cmd;
+
+    $history_file ||= _default_history_file( \@cmd );
+
+    # PTY setup
+    my $pty = RL::PTY->new();
+    $pty->spawn( \@cmd );
+    $pty->clone_winsize_from_stdin();
+
+    local $SIG{WINCH} = sub { $pty->clone_winsize_from_stdin() };
+
+    # Readline backend
+    my $rl = RL::Readline->new_auto( backend => $backend, prompt => '' );
+
+    # Driver for Core
+    my $io = RL::IO::Real->new(
+        pty          => $pty,
+        rl           => $rl,
+        history_file => $history_file,
+        no_history   => $no_history,
+        stdout_fh    => \*STDOUT,
+    );
+    $io->start();
+
+    # Run the core loop
+    RL::Core->run($io);
+
+    $io->finish();
+
+    # Propagate child's exit status as best we can
+    my $st = $pty->try_wait();
+    if ( defined $st ) {
+        if ( $st & 127 ) {
+            my $sig = ( $st & 127 );
+            exit 128 + $sig;
+        }
+        exit( $st >> 8 );
+    }
+    exit 0;
+}
+
+1;
+
+# Only run CLI when executed directly, not when required by tests.
+unless (caller) {
+    RL::CLI->main(@ARGV);
+}
+
+__END__
