@@ -775,3 +775,180 @@ unless (caller) {
 }
 
 __END__
+
+=pod
+
+=encoding UTF-8
+
+=head1 NAME
+
+rl - basic rlwrap-like readline wrapper using a PTY
+
+=head1 SYNOPSIS
+
+  rl command [args...]
+
+  rl [rl-options] -- command [args...]
+
+Examples:
+
+  rl synergy
+
+  rl --backend perl5 -- synergy
+
+  rl --backend gnu --history-file /tmp/synergy.hist -- synergy
+
+=head1 DESCRIPTION
+
+B<rl> is a small wrapper that runs an interactive program under a
+pseudo-terminal (PTY) and provides readline-style input editing,
+history, and filename completion.
+
+The PTY is the key difference from a simple pipe wrapper: the wrapped
+program believes it is connected to a real terminal, so it can print
+prompts, behave interactively, and flush output as expected.
+
+B<rl> is intended as a practical, lightweight replacement for C<rlwrap>
+for common ASCII/line-oriented REPLs.
+
+=head1 HOW IT WORKS
+
+At a high level:
+
+=over 4
+
+=item *
+
+B<rl> allocates a PTY and forks.
+
+=item *
+
+The child process attaches the PTY slave as its controlling terminal
+and C<exec>s the target command.
+
+=item *
+
+The parent process reads output from the PTY master and writes it to
+your terminal.
+
+=item *
+
+User input is read via a readline backend (GNU readline if available,
+otherwise a pure-Perl implementation).
+
+=item *
+
+Any trailing output from the child that does not end with a newline is
+treated as the program's prompt; B<rl> feeds that prompt to readline so
+your input appears after it, rather than overwriting it.
+
+=back
+
+=head1 OPTIONS
+
+Options are only parsed when you use C<-->.
+
+  rl [options] -- command [args...]
+
+=over 4
+
+=item B<--backend> C<auto|gnu|perl5>
+
+Select the readline backend.
+
+=over 4
+
+=item *
+
+C<auto> (default): prefer GNU readline if available; otherwise fall
+back to the pure-Perl backend.
+
+=item *
+
+C<gnu>: require C<Term::ReadLine::Gnu>.
+
+=item *
+
+C<perl5>: require C<Term::ReadLine::Perl5>.
+
+=back
+
+=item B<--history-file> I<PATH>
+
+Path to a persistent history file. If not provided, B<rl> uses a default
+under C<~/.rl/> named after the wrapped command.
+
+=item B<--no-history>
+
+Disable persistent history (in-memory editing still works).
+
+=back
+
+=head1 FILES
+
+=over 4
+
+=item F<~/.rl/>
+
+Default directory used for per-command history files.
+
+=back
+
+=head1 EXIT STATUS
+
+B<rl> attempts to return the wrapped program's exit status.
+
+=head1 LIMITATIONS
+
+=over 4
+
+=item *
+
+This is a "basic replacement" for C<rlwrap>, not a full clone. It does
+not implement rlwrap's filtering, prompt regex features, or completion
+word lists.
+
+=item *
+
+Some programs emit prompts and output in ways that are difficult to
+distinguish purely by "no trailing newline". For typical line-oriented
+REPLs this works well, but extremely chatty output may still redraw
+awkwardly.
+
+=item *
+
+When using the pure-Perl readline backend, output interleaving is best-effort.
+
+=back
+
+=head1 REQUIREMENTS
+
+=over 4
+
+=item *
+
+Perl 5
+
+=item *
+
+C<IO::Pty>
+
+=item *
+
+Either C<Term::ReadLine::Gnu> (recommended) or C<Term::ReadLine::Perl5>
+
+=item *
+
+C<IO::Stty> (used to disable PTY echo)
+
+=back
+
+=head1 AUTHOR
+
+Rich (local tool) + ChatGPT assistance
+
+=head1 LICENSE
+
+Same terms as Perl itself.
+
+=cut
