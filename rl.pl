@@ -586,7 +586,12 @@ sub next_event {
     }
 
     # First priority: if PTY has output, consume it and enqueue events.
-    my @pty_ready = $self->{_sel}->can_read(0);
+    # In blocking-readline mode (Perl5), wait a tiny amount for output so we
+    # don't immediately re-enter readline and "miss" the child's response,
+    # which makes the user press Enter twice.
+    my $pty_timeout = $self->{_use_callback} ? 0 : 0.1;
+    my @pty_ready   = $self->{_sel}->can_read($pty_timeout);
+
     for my $fh (@pty_ready) {
         next if $fh != $self->{pty}->master_fh;
         my ( $data, $err ) = $self->{pty}->read_master(8192);
