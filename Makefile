@@ -12,10 +12,14 @@ readme:
 readme-html: readme
 	pod2html README.pod > README.html
 
-install: test
+install: test man
 	mkdir -p $$HOME/bin && \
 	cp $(EXE).pl $$HOME/bin/$(EXE) && \
-	chmod 755 $$HOME/bin/$(EXE) 
+	chmod 755 $$HOME/bin/$(EXE) && \
+	mv $(EXE).1 $(HOME)/local/share/man/man1
+
+man:
+	pod2man README.pod > $(EXE).1
 
 critique:
 	perlcritic $(EXE).pl
