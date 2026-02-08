@@ -34,7 +34,7 @@ winstall: bat
 	mv $(EXE).pl.bat $(HOME)/bin/ 
 
 test:
-	prove -lv t/core.t
+	prove -lv t/*.t
 
 clean:
 	@rm *{.tdy,~,.bak,.patch} >/dev/null 2>&1 || true
