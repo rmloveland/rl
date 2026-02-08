@@ -526,9 +526,17 @@ sub start {
     my ($self) = @_;
     $self->{_sel} = IO::Select->new();
     $self->{_sel}->add( $self->{pty}->master_fh );
+
+    # Always watch STDIN so we can discard keystrokes while the child is busy
+    # (prevents queued Enters from later becoming empty commands).
+    $self->{_sel}->add( \*STDIN );
     if ( $self->{_use_callback} ) {
-        $self->{_sel}->add( \*STDIN );
         $self->{rl}->install_callback();
+    }
+    else {
+        # Blocking-readline mode: fork an output pump so child output flows
+        # to the terminal even while we're stuck inside readline().
+        $self->_start_output_pump();
     }
 }
 
@@ -543,6 +551,117 @@ sub finish {
     if ( $self->{_use_callback} && $self->{rl}->can('uninstall_callback') ) {
         $self->{rl}->uninstall_callback();
     }
+
+    $self->_stop_output_pump();
+}
+
+sub _start_output_pump {
+    my ($self) = @_;
+    my $pty_master = $self->{pty}->master_fh;
+    my $stdout_fh  = $self->{_stdout_fh};
+
+    # Pipe for the pump to send prompt fragments back to the parent.
+    # The pump writes the trailing (no-newline) fragment after each read,
+    # length-prefixed so the parent can do non-blocking reads.
+    pipe( my $prompt_rd, my $prompt_wr )
+      or die "pipe failed: $!";
+    $prompt_rd->blocking(0);
+
+    my $pid = fork();
+    die "fork (output pump) failed: $!" unless defined $pid;
+
+    if ( $pid == 0 ) {
+        # --- Output pump child process ---
+        close $prompt_rd;
+        $prompt_wr->autoflush(1);
+        $SIG{HUP}  = sub { exit 0 };
+        $SIG{TERM} = sub { exit 0 };
+        $SIG{PIPE} = 'IGNORE';
+
+        my $buf       = '';
+        my $line_buf  = '';    # accumulates output for prompt detection
+        while (1) {
+            my $r = sysread( $pty_master, $buf, 8192 );
+            last if !defined $r || $r == 0;
+
+            # Forward to terminal immediately.
+            my $off = 0;
+            while ( $off < $r ) {
+                my $w = syswrite( $stdout_fh, $buf, $r - $off, $off );
+                last if !defined $w;
+                $off += $w;
+            }
+
+            # Track the prompt: the trailing fragment after the last newline.
+            $line_buf .= $buf;
+            $line_buf =~ s/\r\n/\n/g;
+            $line_buf =~ s/\r/\n/g;
+
+            my $last_nl = rindex( $line_buf, "\n" );
+            my $tail;
+            if ( $last_nl >= 0 ) {
+                $tail     = substr( $line_buf, $last_nl + 1 );
+                $line_buf = $tail;    # keep only the tail
+            }
+            else {
+                $tail = $line_buf;
+            }
+
+            # Send length-prefixed prompt to parent (best-effort, non-fatal).
+            my $msg = pack( 'N', length($tail) ) . $tail;
+            syswrite( $prompt_wr, $msg );
+        }
+        close $prompt_wr;
+        exit 0;
+    }
+
+    # Parent
+    close $prompt_wr;
+    $self->{_pump_pid}       = $pid;
+    $self->{_prompt_pipe_rd} = $prompt_rd;
+}
+
+# Read the latest prompt fragment from the pump pipe (non-blocking).
+# The pump may have sent several updates; we want the most recent one.
+sub _read_pump_prompt {
+    my ($self) = @_;
+    my $rd = $self->{_prompt_pipe_rd} or return '';
+
+    my $raw = '';
+    # Drain everything available on the pipe.
+    while (1) {
+        my $chunk = '';
+        my $r = sysread( $rd, $chunk, 65536 );
+        last if !defined $r || $r == 0;
+        $raw .= $chunk;
+    }
+    return $self->{_last_pump_prompt} // '' if $raw eq '';
+
+    # Parse length-prefixed messages; keep only the last one.
+    my $prompt = '';
+    my $pos    = 0;
+    while ( $pos + 4 <= length($raw) ) {
+        my $len = unpack( 'N', substr( $raw, $pos, 4 ) );
+        $pos += 4;
+        last if $pos + $len > length($raw);    # truncated message
+        $prompt = substr( $raw, $pos, $len );
+        $pos += $len;
+    }
+    $self->{_last_pump_prompt} = $prompt;
+    return $prompt;
+}
+
+sub _stop_output_pump {
+    my ($self) = @_;
+
+    if ( my $rd = delete $self->{_prompt_pipe_rd} ) {
+        close $rd;
+    }
+
+    my $pid = $self->{_pump_pid} or return;
+    kill 'TERM', $pid;
+    waitpid( $pid, 0 );
+    $self->{_pump_pid} = undef;
 }
 
 sub _process_child_output {
@@ -585,26 +704,27 @@ sub next_event {
         return { type => 'child_exit', status => $st };
     }
 
-    # First priority: if PTY has output, consume it and enqueue events.
-    # In blocking-readline mode (Perl5), wait a tiny amount for output so we
-    # don't immediately re-enter readline and "miss" the child's response,
-    # which makes the user press Enter twice.
-    my $pty_timeout = $self->{_use_callback} ? 0 : 0.1;
-    my @pty_ready   = $self->{_sel}->can_read($pty_timeout);
-
-    for my $fh (@pty_ready) {
-        next if $fh != $self->{pty}->master_fh;
-        my ( $data, $err ) = $self->{pty}->read_master(8192);
-        if ( defined $err && $err eq 'eof' ) {
-            return undef;
-        }
-        $self->_process_child_output($data) if defined $data && length($data);
-        return shift @{ $self->{events} }   if @{ $self->{events} };
-    }
-
     if ( $self->{_use_callback} ) {
+        # ----- Interleaved mode (GNU callback) -----
+        # Read PTY output and stdin keypresses in one select loop.
 
-        # Interleaved mode (GNU): wait briefly for either PTY output or stdin.
+        # First, drain any already-available PTY output.
+        {
+            my $pty_fh = $self->{pty}->master_fh;
+            my @pty_ready = $self->{_sel}->can_read(0);
+            for my $fh (@pty_ready) {
+                next if $fh != $pty_fh;
+                my ( $data, $err ) = $self->{pty}->read_master(8192);
+                if ( defined $err && $err eq 'eof' ) {
+                    return undef;
+                }
+                $self->_process_child_output($data)
+                  if defined $data && length($data);
+            }
+            return shift @{ $self->{events} } if @{ $self->{events} };
+        }
+
+        # Wait briefly for either PTY output or stdin.
         my @ready = $self->{_sel}->can_read(0.1);
         for my $fh (@ready) {
             if ( $fh == $self->{pty}->master_fh ) {
@@ -624,16 +744,32 @@ sub next_event {
         return undef;
     }
 
-# Blocking readline mode (Perl5):
-# - We already drained any pending child output above (including prompt fragment).
-# - Now call readline with the captured prompt.
-    my $prompt = $self->{_promptbuf} // '';
-    $self->{_promptbuf} = '';
-    $self->{_outbuf}    = '';
+    # ----- Blocking readline mode (Perl5) with output pump -----
+    # The forked pump process is continuously reading PTY master and writing
+    # to STDOUT, so child output flows to the terminal in real time.
+    # Before entering readline, grab the latest prompt fragment from the pump
+    # so readline knows where the cursor is and won't overwrite the prompt.
 
-    # Update backend prompt for this read.
+    # Give the pump a moment to forward any pending output and send us the
+    # prompt, so we don't enter readline before the prompt is on screen.
+    select( undef, undef, undef, 0.05 );
+
+    my $prompt = $self->_read_pump_prompt();
+
+    # The pump already printed the prompt to the terminal.  Move the cursor
+    # back to column 0 so that readline's own prompt-print overwrites the
+    # same text rather than duplicating it.
+    syswrite( $self->{_stdout_fh}, "\r" ) if length($prompt);
+
     $self->{rl}->{prompt} = $prompt;
     my $line = $self->{rl}->read_line_blocking();
+
+    # After readline returns, check if child exited while we were blocked.
+    my $st2 = $self->{pty}->try_wait();
+    if ( defined $st2 && !defined $line ) {
+        return { type => 'child_exit', status => $st2 };
+    }
+
     return { type => 'line', line => $line };
 }
 
