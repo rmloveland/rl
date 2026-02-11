@@ -64,8 +64,9 @@ sub run {
 
             # Ctrl-D / EOF is represented by undef line in some drivers.
             if ( !defined $line ) {
-                $io->send_to_child('')
-                  ;    # no-op; driver may close underlying fd separately
+                # Send the EOF character (typically Ctrl-D / 0x04) to the PTY.
+                # In canonical mode, this will trigger an EOF on the child's STDIN.
+                $io->send_to_child("\x04");
                 next;
             }
             $io->add_history($line);
@@ -231,6 +232,11 @@ use warnings;
 
 sub supports_callback { 0 }
 
+sub set_prompt {
+    my ( $self, $prompt ) = @_;
+    $self->{prompt} = $prompt;
+}
+
 sub new { die "abstract" }
 
 sub prompt { $_[0]->{prompt} }
@@ -382,7 +388,7 @@ sub install_callback {
     my $term = $self->{term};
 
     $term->callback_handler_install(
-        $self->{prompt},
+        $self->{prompt} // '',
         sub {
             my ($line) = @_;
 
@@ -390,6 +396,18 @@ sub install_callback {
             push @{ $self->{completed} }, $line;
         }
     );
+}
+
+sub set_prompt {
+    my ( $self, $prompt ) = @_;
+    $self->{prompt} = $prompt;
+    $self->install_callback();
+    # Force readline to redisplay the prompt immediately
+    my $term = $self->{term};
+    eval {
+        $term->rl_on_new_line();
+        $term->rl_redisplay();
+    };
 }
 
 sub read_char_callback {
@@ -595,7 +613,6 @@ sub _start_output_pump {
             # Track the prompt: the trailing fragment after the last newline.
             $line_buf .= $buf;
             $line_buf =~ s/\r\n/\n/g;
-            $line_buf =~ s/\r/\n/g;
 
             my $last_nl = rindex( $line_buf, "\n" );
             my $tail;
@@ -668,9 +685,8 @@ sub _process_child_output {
     my ( $self, $data ) = @_;
     return if !defined $data || $data eq '';
 
-    # Normalize CRLF / CR to LF for prompt parsing.
+    # Normalize CRLF to LF for prompt parsing.
     $data =~ s/\r\n/\n/g;
-    $data =~ s/\r/\n/g;
 
     $self->{_outbuf} .= $data;
 
@@ -684,7 +700,13 @@ sub _process_child_output {
 
  # The tail is whatever the child printed without a terminating newline.
  # Treat it as the prompt and do NOT print it directly; readline will render it.
-    $self->{_promptbuf} = $tail // '';
+    my $new_prompt = $tail // '';
+    if ( $new_prompt ne $self->{_promptbuf} ) {
+        $self->{_promptbuf} = $new_prompt;
+        if ( $self->{_use_callback} ) {
+            $self->{rl}->set_prompt($new_prompt);
+        }
+    }
 
     # Reset outbuf to just the tail (not yet printed).
     $self->{_outbuf} = $self->{_promptbuf};
@@ -872,6 +894,7 @@ sub main {
     $pty->clone_winsize_from_stdin();
 
     local $SIG{WINCH} = sub { $pty->clone_winsize_from_stdin() };
+    local $SIG{INT}   = 'IGNORE';    # Let child handle Ctrl-C via PTY
 
     # Readline backend
     my $rl = RL::Readline->new_auto( backend => $backend, prompt => '' );

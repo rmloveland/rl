@@ -104,4 +104,18 @@ require "$FindBin::Bin/../rl.pl";
         "core ignores unknown event and stops at child_exit" );
 }
 
+# --- Test 4: EOF (undef line) sends \x04 to child ---
+{
+    my $io = FakeIO->new(
+        events => [
+            { type => 'line',       line   => undef },
+            { type => 'child_exit', status => 0 },
+        ]
+    );
+
+    RL::Core->run($io);
+
+    is_deeply( $io->sent, ["\x04"], "core sends 0x04 on EOF" );
+}
+
 done_testing();
