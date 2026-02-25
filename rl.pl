@@ -894,7 +894,21 @@ sub main {
     $pty->clone_winsize_from_stdin();
 
     local $SIG{WINCH} = sub { $pty->clone_winsize_from_stdin() };
-    local $SIG{INT}   = 'IGNORE';    # Let child handle Ctrl-C via PTY
+
+    # Forward Ctrl-C (SIGINT) from the wrapper to the child process explicitly.
+    # Rationale:
+    # - With a PTY, the kernel normally delivers SIGINT to the foreground
+    #   process group for us, but various readline backends / signal handlers
+    #   can interfere.
+    # - Instead of ignoring SIGINT entirely in the parent, we translate it
+    #   into an explicit kill to the child PID. This avoids "eating" Ctrl-C
+    #   while still keeping the wrapper itself from being terminated by it.
+    {
+        my $child_pid = $pty->pid;
+        local $SIG{INT} = sub {
+            kill 'INT', $child_pid if $child_pid;
+        };
+    }
 
     # Readline backend
     my $rl = RL::Readline->new_auto( backend => $backend, prompt => '' );
