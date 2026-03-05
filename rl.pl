@@ -385,6 +385,7 @@ sub read_line_blocking {
 
 sub install_callback {
     my ($self) = @_;
+    return if $self->{_callback_installed};
     my $term = $self->{term};
 
     $term->callback_handler_install(
@@ -396,14 +397,21 @@ sub install_callback {
             push @{ $self->{completed} }, $line;
         }
     );
+    $self->{_callback_installed} = 1;
 }
 
 sub set_prompt {
     my ( $self, $prompt ) = @_;
     $self->{prompt} = $prompt;
-    $self->install_callback();
-    # Force readline to redisplay the prompt immediately
     my $term = $self->{term};
+
+    # In callback mode, update the active prompt without reinstalling the
+    # callback handler. Reinstalling repeatedly can lose line-completion events.
+    if ( $self->{_callback_installed} && $term->can('rl_set_prompt') ) {
+        eval { $term->rl_set_prompt( $self->{prompt} // '' ); 1 };
+    }
+
+    # Force readline to redisplay the prompt immediately
     eval {
         $term->rl_on_new_line();
         $term->rl_redisplay();
@@ -418,8 +426,10 @@ sub read_char_callback {
 sub uninstall_callback {
     my ($self) = @_;
     eval { $self->{term}->callback_handler_remove() };
+    $self->{_callback_installed} = 0;
 }
 
+sub take_completed_lines { RL::Readline::Base::take_completed_lines(@_) }
 sub add_history_line  { RL::Readline::Base::add_history_line(@_) }
 sub load_history_file { RL::Readline::Base::load_history_file(@_) }
 sub save_history_file { RL::Readline::Base::save_history_file(@_) }
