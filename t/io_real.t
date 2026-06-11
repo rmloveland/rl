@@ -1,6 +1,7 @@
 use strict;
 use warnings;
 use Test::More;
+use File::Temp qw(tempdir);
 
 # We require rl.pl to get the packages, but we'll mock the dependencies.
 require "./rl.pl";
@@ -34,6 +35,11 @@ sub set_prompt {
 }
 
 package main;
+
+sub _mode {
+    my ($path) = @_;
+    return ( stat($path) )[2] & 07777;
+}
 
 subtest "Prompt Detection and Event Generation" => sub {
     my $rl = MockRL->new(supports_cb => 1);
@@ -141,6 +147,35 @@ subtest "Blocking mode: prompt churn still preserves Enter" => sub {
     is( $io->{rl}->{prompt}, 'new> ', "latest prompt chosen from pump stream" );
 
     close $rd;
+};
+
+subtest "default history directory is private" => sub {
+    my $home = tempdir( CLEANUP => 1 );
+    local $ENV{HOME} = $home;
+    my $path = RL::CLI::_default_history_file( ['synergy'] );
+    my $dir  = "$home/.rl";
+
+    is( $path, "$dir/synergy.history", "default history path is under ~/.rl" );
+    ok( -d $dir, "history directory created" );
+    is( _mode($dir), 0700, "history directory mode is 0700" );
+};
+
+subtest "add_history creates private history file" => sub {
+    my $dir  = tempdir( CLEANUP => 1 );
+    my $path = "$dir/test.history";
+    my $rl   = MockRL->new();
+    my $pty  = MockPTY->new();
+
+    my $io = RL::IO::Real->new(
+        pty          => $pty,
+        rl           => $rl,
+        history_file => $path,
+    );
+
+    $io->add_history("secret-ish command");
+
+    ok( -f $path, "history file created" );
+    is( _mode($path), 0600, "history file mode is 0600" );
 };
 
 done_testing();

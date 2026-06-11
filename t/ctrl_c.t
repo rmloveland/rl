@@ -12,21 +12,31 @@ require "./rl.pl";
 # signal handling setup in the code.
 
 subtest "Parent SIGINT Handler Configuration" => sub {
-    # This subtest used to assert detailed structure of the SIGINT handler
-    # in RL::CLI by grepping rl.pl and even referencing %SIG inside a regex,
-    # which was brittle and caused failures unrelated to runtime behavior.
-    #
-    # We now only assert, at a high level, that the documentation comment
-    # about forwarding Ctrl-C exists. The precise handler implementation is
-    # covered by manual testing and higher-level behavior, not this grep.
+    my $child_pid_seen;
+    my $sigint_handler_seen;
 
-    my $rl_pl_content = do { local $/; open my $fh, '<', 'rl.pl' or die $!; <$fh> };
+    {
+        ok( RL::CLI->can('_run_with_sigint_forwarding'),
+            "CLI exposes SIGINT forwarding helper" );
 
-    like(
-        $rl_pl_content,
-        qr/Forward Ctrl-C \(SIGINT\) from the wrapper to the child process explicitly\./,
-        "SIGINT forwarding strategy is documented in rl.pl"
-    );
+        RL::CLI->_run_with_sigint_forwarding(
+            4242,
+            sub {
+                $sigint_handler_seen = $SIG{INT};
+                return 123;
+            },
+            sub {
+                my ( $signal, $pid ) = @_;
+                $child_pid_seen = $pid if $signal eq 'INT';
+                return 1;
+            },
+        );
+    }
+
+    ok( ref($sigint_handler_seen) eq 'CODE',
+        "SIGINT handler is installed while core loop runs" );
+    $sigint_handler_seen->();
+    is( $child_pid_seen, 4242, "SIGINT handler forwards INT to child pid" );
 };
 subtest "Signal-based Exit Status Handling" => sub {
     # Verify that RL::CLI correctly propagates signal-based exit status
@@ -81,7 +91,7 @@ subtest "Mock Child Exit with Signal" => sub {
     my $io = MockIOSignal->new();
     my $result = RL::Core->run($io);
     
-    is($result, 0, "Core returns 0 even when child exits with signal");
+    is($result, POSIX::SIGINT, "Core returns child signal wait status");
     is($io->{call_count}, 1, "Core stops after child_exit event");
 };
 

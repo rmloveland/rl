@@ -98,11 +98,16 @@ C<perl5>: require C<Term::ReadLine::Perl5>.
 =item B<--history-file> I<PATH>
 
 Path to a persistent history file. If not provided, B<rl> uses a default
-under C<~/.rl/> named after the wrapped command.
+under C<~/.rl/> named after the wrapped command. B<rl> creates the
+default history directory with mode C<0700> and history files with mode
+C<0600> on systems that support Unix file modes.
 
 =item B<--no-history>
 
 Disable persistent history (in-memory editing still works).
+
+Use this for sessions where commands may contain passwords, API keys,
+access tokens, or other secrets.
 
 =back
 
@@ -112,9 +117,23 @@ Disable persistent history (in-memory editing still works).
 
 =item F<~/.rl/>
 
-Default directory used for per-command history files.
+Default directory used for per-command history files. B<rl> attempts to
+keep this directory private to the current user.
 
 =back
+
+=head1 HISTORY PRIVACY
+
+B<rl> records non-empty input lines in a per-command history file by
+default. This is convenient for ordinary REPL use, but it can preserve
+sensitive text if you type passwords, API keys, access tokens, or other
+secrets into the wrapped command.
+
+Use C<--no-history> for sensitive sessions, or C<--history-file> to put
+history somewhere command-specific. B<rl> attempts to create C<~/.rl/>
+with mode C<0700> and history files with mode C<0600>, but filesystem
+permissions are best-effort and do not replace avoiding history for
+secret-bearing sessions.
 
 =head1 EXIT STATUS
 

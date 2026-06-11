@@ -46,6 +46,7 @@ use warnings;
 sub run {
     my ( $class, $io ) = @_;
     my $running = 1;
+    my $status;
 
     while ($running) {
         my $ev = $io->next_event();
@@ -73,6 +74,7 @@ sub run {
             $io->send_to_child( $line . "\n" );
         }
         elsif ( $t eq 'child_exit' ) {
+            $status = $ev->{status};
             $running = 0;
         }
         else {
@@ -80,7 +82,7 @@ sub run {
         }
     }
 
-    return 0;
+    return $status // 0;
 }
 
 1;
@@ -302,6 +304,7 @@ sub save_history_file {
         && ( $feat->{writeHistory} || $feat->{WriteHistory} ) )
     {
         eval { $term->WriteHistory($path); 1 } or return 0;
+        eval { chmod 0600, $path };
         return 1;
     }
 
@@ -830,6 +833,7 @@ sub add_history {
 
     # Best-effort append, ignore errors.
     if ( open my $fh, '>>', $path ) {
+        chmod 0600, $path;
         print {$fh} $line, "\n";
         close $fh;
     }
@@ -858,9 +862,25 @@ sub _default_history_file {
     my $home = $ENV{HOME} || '.';
     my $dir  = File::Spec->catdir( $home, '.rl' );
     if ( !-d $dir ) {
-        mkdir $dir;    # best-effort
+        mkdir $dir, 0700;    # best-effort
     }
+    chmod 0700, $dir if -d $dir;
     return File::Spec->catfile( $dir, "$base.history" );
+}
+
+sub _run_with_sigint_forwarding {
+    my ( $class, $child_pid, $code, $send_signal ) = @_;
+    die "callback required" if ref($code) ne 'CODE';
+    $send_signal ||= sub {
+        my ( $signal, $pid ) = @_;
+        return kill $signal, $pid;
+    };
+
+    local $SIG{INT} = sub {
+        $send_signal->( 'INT', $child_pid ) if $child_pid;
+    };
+
+    return $code->();
 }
 
 sub main {
@@ -905,21 +925,6 @@ sub main {
 
     local $SIG{WINCH} = sub { $pty->clone_winsize_from_stdin() };
 
-    # Forward Ctrl-C (SIGINT) from the wrapper to the child process explicitly.
-    # Rationale:
-    # - With a PTY, the kernel normally delivers SIGINT to the foreground
-    #   process group for us, but various readline backends / signal handlers
-    #   can interfere.
-    # - Instead of ignoring SIGINT entirely in the parent, we translate it
-    #   into an explicit kill to the child PID. This avoids "eating" Ctrl-C
-    #   while still keeping the wrapper itself from being terminated by it.
-    {
-        my $child_pid = $pty->pid;
-        local $SIG{INT} = sub {
-            kill 'INT', $child_pid if $child_pid;
-        };
-    }
-
     # Readline backend
     my $rl = RL::Readline->new_auto( backend => $backend, prompt => '' );
 
@@ -933,13 +938,26 @@ sub main {
     );
     $io->start();
 
-    # Run the core loop
-    RL::Core->run($io);
+    # Run the core loop. Forward Ctrl-C (SIGINT) from the wrapper to the
+    # child process explicitly while the loop is active.
+    # Rationale:
+    # - With a PTY, the kernel normally delivers SIGINT to the foreground
+    #   process group for us, but various readline backends / signal handlers
+    #   can interfere.
+    # - Instead of ignoring SIGINT entirely in the parent, we translate it
+    #   into an explicit kill to the child PID. This avoids "eating" Ctrl-C
+    #   while still keeping the wrapper itself from being terminated by it.
+    my $st = RL::CLI->_run_with_sigint_forwarding(
+        $pty->pid,
+        sub {
+            return RL::Core->run($io);
+        }
+    );
 
     $io->finish();
 
     # Propagate child's exit status as best we can
-    my $st = $pty->try_wait();
+    $st = $pty->try_wait() if !defined $st;
     if ( defined $st ) {
         if ( $st & 127 ) {
             my $sig = ( $st & 127 );
@@ -1059,11 +1077,16 @@ C<perl5>: require C<Term::ReadLine::Perl5>.
 =item B<--history-file> I<PATH>
 
 Path to a persistent history file. If not provided, B<rl> uses a default
-under C<~/.rl/> named after the wrapped command.
+under C<~/.rl/> named after the wrapped command. B<rl> creates the
+default history directory with mode C<0700> and history files with mode
+C<0600> on systems that support Unix file modes.
 
 =item B<--no-history>
 
 Disable persistent history (in-memory editing still works).
+
+Use this for sessions where commands may contain passwords, API keys,
+access tokens, or other secrets.
 
 =back
 
@@ -1073,9 +1096,23 @@ Disable persistent history (in-memory editing still works).
 
 =item F<~/.rl/>
 
-Default directory used for per-command history files.
+Default directory used for per-command history files. B<rl> attempts to
+keep this directory private to the current user.
 
 =back
+
+=head1 HISTORY PRIVACY
+
+B<rl> records non-empty input lines in a per-command history file by
+default. This is convenient for ordinary REPL use, but it can preserve
+sensitive text if you type passwords, API keys, access tokens, or other
+secrets into the wrapped command.
+
+Use C<--no-history> for sensitive sessions, or C<--history-file> to put
+history somewhere command-specific. B<rl> attempts to create C<~/.rl/>
+with mode C<0700> and history files with mode C<0600>, but filesystem
+permissions are best-effort and do not replace avoiding history for
+secret-bearing sessions.
 
 =head1 EXIT STATUS
 

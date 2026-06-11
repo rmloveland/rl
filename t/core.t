@@ -118,4 +118,16 @@ require "$FindBin::Bin/../rl.pl";
     is_deeply( $io->sent, ["\x04"], "core sends 0x04 on EOF" );
 }
 
+# --- Test 5: child_exit status is returned to caller ---
+{
+    my $status = 7 << 8;
+    my $io = FakeIO->new(
+        events => [
+            { type => 'child_exit', status => $status },
+        ]
+    );
+
+    is( RL::Core->run($io), $status, "core returns child wait status" );
+}
+
 done_testing();
